@@ -114,13 +114,15 @@ def _make_expander(node, kwargs):
 
     seed = kwargs.get("seed", 0)
     selection_mode = kwargs.get("selection_mode", "Manual")
+    wildcard_priority = kwargs.get("wildcard_priority", "file_first")
     current_file = _yaml_file_for(node, kwargs)
     ident = "|".join(f"{k}={kwargs[k]}" for k in sorted(kwargs) if k not in _VOLATILE_KEYS)
 
     def expand(text):
         state_key = f"{type(node).__name__}|{ident}|additional_text|{text}"
         return node.expand_wildcards(text, _additional_seed(seed), selection_mode,
-                                     state_key, current_file)
+                                     state_key, current_file,
+                                     wildcard_priority=wildcard_priority)
     return expand
 
 
@@ -143,7 +145,16 @@ def with_text_options(cls):
     @classmethod
     def INPUT_TYPES(klass):
         types = orig_input_types(klass)
-        types.setdefault("optional", {}).update(TEXT_OPTION_INPUTS)
+        optional = types.setdefault("optional", {})
+        optional.update(TEXT_OPTION_INPUTS)
+        # wildcard_priority (defined by the node itself as an optional
+        # input) must stay AFTER the common options above: saved
+        # workflows store widget values by position and their trailing
+        # values are these common options, so a newer widget appended
+        # after them leaves old values aligned and simply takes its
+        # default when a saved workflow has no value for it.
+        if "wildcard_priority" in optional:
+            optional["wildcard_priority"] = optional.pop("wildcard_priority")
         return types
 
     @classmethod

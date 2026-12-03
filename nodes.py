@@ -55,6 +55,13 @@ def yaml_key_name(key):
 FILE_WILDCARD_PATTERN = re.compile(r'__([\w\-./\\]+?)__')
 
 
+# Priority options for plain __name__ wildcards whose name exists both as
+# a .txt file and as a YAML key. Selectable per node through the
+# wildcard_priority widget; "file_first" is the default so existing
+# file-based setups keep their behaviour.
+WILDCARD_PRIORITIES = ("file_first", "yaml_first")
+
+
 def find_impact_wildcard_dir(base_dir):
     """
     Locate ComfyUI-Impact-Pack/wildcards next to this node's folder.
@@ -575,13 +582,22 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
     
     # Class variable to track wildcard state for sequential mode
     _wildcard_state = {}
-    
+
+    # __name__ collisions already reported to the console, keyed by
+    # (name, file path, priority, YAML source). Class-level so a
+    # collision is announced once per process instead of on every run.
+    _collision_warned_keys = set()
+
     def __init__(self):
         super().__init__()
         # Set up wildcard directory
         self.wildcard_dir = self._get_wildcard_dir()
         # Cache for YAML structure (for key-based wildcards)
         self._yaml_structure_cache = {}
+        # Failed YAML loads, path -> (mtime_ns, size) stamp, so a
+        # broken file is not re-read (and re-reported) for every
+        # __name__ in one run
+        self._yaml_load_failed = {}
     
     def _get_wildcard_dir(self):
         """Get the wildcard directory path"""
@@ -606,27 +622,42 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
         Caches the structure for reuse
         """
         file_path_str = str(file_path)
-        
-        # Check cache first
-        if file_path_str in self._yaml_structure_cache:
-            return self._yaml_structure_cache[file_path_str]
-        
+
         if not YAML_AVAILABLE or Path(file_path).suffix.lower() not in YAML_SUFFIXES:
             return None
-        
+
+        # Both caches are keyed by the file's (mtime_ns, size) stamp,
+        # so editing the file invalidates success and failure alike.
+        try:
+            st = Path(file_path).stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+
+        cached = self._yaml_structure_cache.get(file_path_str)
+        if cached is not None and stamp is not None and cached[0] == stamp:
+            return cached[1]
+
+        if stamp is not None and self._yaml_load_failed.get(file_path_str) == stamp:
+            # Already failed for this exact file version; stay quiet
+            return None
+
         try:
             with open(file_path, 'r', encoding=TEXT_ENCODING) as f:
                 data = yaml.safe_load(f)
-            
+
             if data is None:
+                self._yaml_load_failed[file_path_str] = stamp
                 return None
-            
-            # Cache the structure
-            self._yaml_structure_cache[file_path_str] = data
+
+            # Cache the structure together with its stamp
+            self._yaml_structure_cache[file_path_str] = (stamp, data)
+            self._yaml_load_failed.pop(file_path_str, None)
             return data
-            
+
         except Exception as e:
             print(f"[Wildcard Preset Selector] Error loading YAML structure: {e}")
+            self._yaml_load_failed[file_path_str] = stamp
             return None
     
     def get_yaml_key_content(self, yaml_data, key):
@@ -692,23 +723,31 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
                 "preset_index": ("INT", {"default": 0, "min": 0, "max": 9999, "step": 1}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
                 "enable_wildcard": ("BOOLEAN", {"default": True}),
+            },
+            # Optional on purpose: a required widget would be ordered
+            # before the decorator's optional common options and shift
+            # the positional widget values of saved workflows.
+            "optional": {
+                "wildcard_priority": (list(WILDCARD_PRIORITIES), {"default": "file_first"}),
             }
         }
-    
+
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
     RETURN_NAMES = ("text", "preset_list", "selected_info", "keyword")
     FUNCTION = "select_preset_with_wildcard"
     CATEGORY = "text"
     
     @classmethod
-    def IS_CHANGED(cls, preset_file, absolute_path, keyword, keyword_mode, selection_mode, preset_index, seed, enable_wildcard):
-        return f"{preset_file}_{absolute_path}_{keyword}_{keyword_mode}_{selection_mode}_{preset_index}_{seed}_{enable_wildcard}"
+    def IS_CHANGED(cls, preset_file, absolute_path, keyword, keyword_mode, selection_mode, preset_index, seed, enable_wildcard, wildcard_priority="file_first"):
+        return f"{preset_file}_{absolute_path}_{keyword}_{keyword_mode}_{selection_mode}_{preset_index}_{seed}_{enable_wildcard}_{wildcard_priority}"
     
-    def expand_wildcards(self, text, seed, selection_mode, state_key="", current_file=None):
+    def expand_wildcards(self, text, seed, selection_mode, state_key="", current_file=None, wildcard_priority="file_first"):
         """
         Expand wildcard syntax in text - FIXED to recursively expand
         - {A|B|C} -> choice from A, B, C (random or sequential)
-        - __filename__ -> line from wildcards/filename.txt (random or sequential)
+        - __name__ -> line from wildcards/name.txt, falling back to a YAML
+          key of the same name (Impact Pack style); wildcard_priority
+          decides which source wins when both exist
         - {__key__|__key__} -> content from YAML keys in current file (Impact Pack style)
         - Supports nesting: {A|{B|C}}
         
@@ -733,15 +772,15 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
         # FIXED: Recursively expand wildcards until no more wildcards remain
         max_depth = 10  # Prevent infinite loops
         depth = 0
-        
+
         while depth < max_depth:
             original_text = text
             
             # First, expand YAML key-based wildcards {__key__|__key__}
             text = self._expand_yaml_key_wildcards(text, is_sequential, state_key, current_file)
             
-            # Process __filename__ wildcards
-            text = self._expand_file_wildcards(text, is_sequential, state_key)
+            # Process plain __name__ wildcards (file, with YAML key fallback)
+            text = self._expand_plain_wildcards(text, is_sequential, state_key, current_file, wildcard_priority)
             
             # Process {A|B|C} wildcards with nesting support
             text = self._expand_choice_wildcards(text, is_sequential, state_key)
@@ -757,16 +796,26 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
         
         return text
     
+    def _wildcard_yaml_data(self, current_file):
+        """
+        YAML structure used for key lookups (braced {__key__} wildcards
+        and the YAML side of plain __name__ resolution).
+
+        The base implementation loads the currently selected file.
+        Multi-File / Folder nodes override this to return their merged
+        YAML data instead.
+        """
+        if not current_file:
+            return None
+        return self.load_yaml_structure(current_file)
+
     def _expand_yaml_key_wildcards(self, text, is_sequential, state_key, current_file):
         """
         Expand Impact Pack style {__key__|__key__} wildcards
         Selects content from YAML keys in the current file
         """
-        if not current_file:
-            return text
-        
         # Load YAML structure
-        yaml_data = self.load_yaml_structure(current_file)
+        yaml_data = self._wildcard_yaml_data(current_file)
         if not yaml_data:
             return text
         
@@ -783,10 +832,16 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
             if not keys:
                 return match.group(0)
             
-            # Collect all possible choices from all keys
+            # Collect all possible choices from all keys. A path-style
+            # key resolves by walking the YAML nesting first, exactly
+            # like a plain __name__ wildcard, so both forms agree.
             all_choices = []
             for key in keys:
-                key_content = self.get_yaml_key_content(yaml_data, key)
+                key_content = []
+                if '/' in key:
+                    key_content = self._get_yaml_key_content_by_path(yaml_data, key) or []
+                if not key_content:
+                    key_content = self.get_yaml_key_content(yaml_data, key)
                 all_choices.extend(key_content)
             
             if not all_choices:
@@ -812,55 +867,143 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
         
         return re.sub(pattern, replace_yaml_key, text)
     
-    def _expand_file_wildcards(self, text, is_sequential, state_key):
+    def _get_yaml_key_content_by_path(self, yaml_data, name):
         """
-        Expand __filename__ wildcards by reading from wildcard files
-        Searches in:
-        1. presets directory
-        2. wildcards directory (Impact Pack)
+        Content for a path-style name such as "hair/color": walk the
+        YAML nesting one segment at a time (each segment may match a
+        key exactly or by its yaml_key_name form) and return the
+        content under the final segment.
+
+        The walk is tried from the top level first. When the first
+        segment is not a top-level key (e.g. everything sits under
+        one package key), every key with that name, in depth-first
+        order, is tried as the anchor, and the first anchor from
+        which the remaining segments fully resolve wins; the walk
+        never continues into an unrelated branch.
+
+        Returns the content list (possibly empty, when the path
+        resolves to an empty value), or None when the path does not
+        resolve at all.
         """
-        def replace_file_wildcard(match):
-            filename = match.group(1).replace('\\', '/').strip('/')
-            filepath = self._resolve_wildcard_file(filename)
-            
-            if not filepath:
-                print(f"[Wildcard Preset Selector] Warning: Wildcard file not found: {filename}.txt")
-                return match.group(0)  # Return original if file not found
-            
-            try:
-                with open(filepath, 'r', encoding=TEXT_ENCODING) as f:
-                    # strip before the # test, as load_preset_lines does, so an
-                    # indented "  # comment" is still a comment
-                    lines = [line.strip() for line in f
-                             if line.strip() and not line.strip().startswith('#')]
-                
-                if not lines:
-                    print(f"[Wildcard Preset Selector] Warning: Wildcard file is empty: {filepath}")
-                    return match.group(0)
-                
-                # Select line based on mode
-                if is_sequential:
-                    # Sequential: cycle through lines
-                    wc_state_key = f"{state_key}_file_{filename}"
-                    if wc_state_key not in self._wildcard_state:
-                        self._wildcard_state[wc_state_key] = 0
-                    
-                    index = self._wildcard_state[wc_state_key] % len(lines)
-                    selected = lines[index]
-                    
-                    # Advance position for next execution
-                    self._wildcard_state[wc_state_key] = (index + 1) % len(lines)
-                    return selected
+        segments = name.split('/')
+
+        def resolve(container, segment):
+            if not isinstance(container, dict):
+                return None, False
+            if segment in container:
+                return container[segment], True
+            for k, v in container.items():
+                if yaml_key_name(k) == segment:
+                    return v, True
+            return None, False
+
+        def walk(container, segs):
+            current = container
+            for seg in segs:
+                current, found = resolve(current, seg)
+                if not found:
+                    return None
+            return self._extract_content_from_value(current)
+
+        def anchors(container, segment):
+            if isinstance(container, dict):
+                for k, v in container.items():
+                    if k == segment or yaml_key_name(k) == segment:
+                        yield v
+                for v in container.values():
+                    yield from anchors(v, segment)
+
+        result = walk(yaml_data, segments)
+        if result is not None:
+            return result
+        for anchor in anchors(yaml_data, segments[0]):
+            result = walk(anchor, segments[1:])
+            if result is not None:
+                return result
+        return None
+
+    def _expand_plain_wildcards(self, text, is_sequential, state_key, current_file, wildcard_priority):
+        """
+        Expand plain __name__ wildcards.
+
+        A name is looked up both as a .txt file (presets directory, then
+        the Impact Pack wildcards directory) and as a key in the YAML
+        data for the current context (the selected file, or the merged
+        data in Multi-File / Folder nodes). wildcard_priority decides
+        which source wins when the name exists in both; a collision is
+        reported once per name, file and priority per process. When
+        neither source has the name, the wildcard is left as-is with a
+        warning.
+        """
+        def pick(choices, state_suffix):
+            if is_sequential:
+                wc_state_key = f"{state_key}_{state_suffix}"
+                if wc_state_key not in self._wildcard_state:
+                    self._wildcard_state[wc_state_key] = 0
+                index = self._wildcard_state[wc_state_key] % len(choices)
+                self._wildcard_state[wc_state_key] = (index + 1) % len(choices)
+                return choices[index]
+            return random.choice(choices)
+
+        def replace_plain_wildcard(match):
+            name = match.group(1).replace('\\', '/').strip('/')
+
+            # File side
+            filepath = self._resolve_wildcard_file(name)
+            file_choices = None
+            if filepath:
+                try:
+                    with open(filepath, 'r', encoding=TEXT_ENCODING) as f:
+                        # strip before the # test, as load_preset_lines does, so an
+                        # indented "  # comment" is still a comment
+                        lines = [line.strip() for line in f
+                                 if line.strip() and not line.strip().startswith('#')]
+                    if lines:
+                        file_choices = lines
+                    else:
+                        print(f"[Wildcard Preset Selector] Warning: Wildcard file is empty: {filepath}")
+                except Exception as e:
+                    print(f"[Wildcard Preset Selector] Error reading wildcard file {filepath}: {e}")
+
+            # YAML side: a path-style name is resolved by walking the
+            # YAML nesting segment by segment, so __hair/color__ cannot
+            # pick up an unrelated branch's "color" key. When the path
+            # does not resolve, only a literal key with that full name
+            # is tried; the last segment is NOT searched on its own,
+            # because that could silently return another branch's value
+            # (the caller then reports the name as not found instead).
+            yaml_choices = []
+            yaml_data = self._wildcard_yaml_data(current_file)
+            if yaml_data:
+                if '/' in name:
+                    by_path = self._get_yaml_key_content_by_path(yaml_data, name)
+                    if by_path is not None:
+                        yaml_choices = by_path
+                    else:
+                        yaml_choices = self.get_yaml_key_content(yaml_data, name)
                 else:
-                    # Random selection from file
-                    return random.choice(lines)
-                
-            except Exception as e:
-                print(f"[Wildcard Preset Selector] Error reading wildcard file {filepath}: {e}")
-                return match.group(0)
-        
-        return FILE_WILDCARD_PATTERN.sub(replace_file_wildcard, text)
-    
+                    yaml_choices = self.get_yaml_key_content(yaml_data, name)
+
+            collision_key = (name, str(filepath), wildcard_priority, str(current_file))
+            if file_choices and yaml_choices and collision_key not in self._collision_warned_keys:
+                self._collision_warned_keys.add(collision_key)
+                winner = "file" if wildcard_priority != "yaml_first" else "YAML key"
+                print(f"[Wildcard Preset Selector] Warning: __{name}__ exists as both "
+                      f"a file ({filepath}) and a YAML key; using {winner} "
+                      f"(wildcard_priority={wildcard_priority})")
+
+            order = ("yaml", "file") if wildcard_priority == "yaml_first" else ("file", "yaml")
+            for source in order:
+                if source == "file" and file_choices:
+                    return pick(file_choices, f"file_{name}")
+                if source == "yaml" and yaml_choices:
+                    return pick(yaml_choices, f"plainyaml_{name}")
+
+            print(f"[Wildcard Preset Selector] Warning: Wildcard not found: __{name}__ (no {name}.txt, no YAML key)")
+            return match.group(0)
+
+        return FILE_WILDCARD_PATTERN.sub(replace_plain_wildcard, text)
+
     def _resolve_wildcard_file(self, filename):
         """
         Path of the .txt file for __filename__, or None.
@@ -933,7 +1076,7 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
         
         return text
     
-    def select_preset_with_wildcard(self, preset_file, absolute_path, keyword, keyword_mode, selection_mode, preset_index, seed, enable_wildcard):
+    def select_preset_with_wildcard(self, preset_file, absolute_path, keyword, keyword_mode, selection_mode, preset_index, seed, enable_wildcard, wildcard_priority="file_first"):
         """Main selection logic with wildcard expansion support"""
         
         # First, use parent class to select preset
@@ -975,7 +1118,7 @@ class PromptPresetSelectorWithWildcard(PromptPresetSelector):
             state_key = f"{file_identifier}_{keyword}_{keyword_mode}_wildcard"
             
             # Expand wildcards with mode awareness and current file context
-            text = self.expand_wildcards(text, seed, selection_mode, state_key, current_file)
+            text = self.expand_wildcards(text, seed, selection_mode, state_key, current_file, wildcard_priority)
             
             # Update info if wildcards were expanded
             if text != original_text:
@@ -1020,6 +1163,9 @@ class PromptPresetSelectorWithImage(PromptPresetSelectorWithWildcard):
                 "enable_wildcard": ("BOOLEAN", {"default": True}),
                 # Image selection parameter
                 "image_index": ("INT", {"default": 0, "min": 0, "max": 9999, "step": 1}),
+            },
+            "optional": {
+                "wildcard_priority": (list(WILDCARD_PRIORITIES), {"default": "file_first"}),
             }
         }
     
@@ -1030,9 +1176,9 @@ class PromptPresetSelectorWithImage(PromptPresetSelectorWithWildcard):
     
     @classmethod
     def IS_CHANGED(cls, preset_file, absolute_path, keyword, keyword_mode, selection_mode, 
-                   preset_index, seed, enable_wildcard, image_index):
+                   preset_index, seed, enable_wildcard, image_index, wildcard_priority="file_first"):
         """Determines if the node output should be recalculated."""
-        return f"{preset_file}_{absolute_path}_{keyword}_{keyword_mode}_{selection_mode}_{preset_index}_{seed}_{enable_wildcard}_{image_index}"
+        return f"{preset_file}_{absolute_path}_{keyword}_{keyword_mode}_{selection_mode}_{preset_index}_{seed}_{enable_wildcard}_{image_index}_{wildcard_priority}"
     
     def parse_image_folder_from_key(self, key_text):
         """
@@ -1279,7 +1425,7 @@ class PromptPresetSelectorWithImage(PromptPresetSelectorWithWildcard):
             return None
     
     def select_preset_with_image(self, preset_file, absolute_path, keyword, keyword_mode, 
-                                 selection_mode, preset_index, seed, enable_wildcard, image_index):
+                                 selection_mode, preset_index, seed, enable_wildcard, image_index, wildcard_priority="file_first"):
         """
         Main selection logic with image support
         Returns: (text, image, image_path, preset_list, selected_info, keyword)
@@ -1380,7 +1526,8 @@ class PromptPresetSelectorWithImage(PromptPresetSelectorWithWildcard):
         # Now get the expanded text from parent class
         text, preset_list, info, keyword_text = self.select_preset_with_wildcard(
             preset_file, absolute_path, keyword, keyword_mode,
-            selection_mode, preset_index, seed, enable_wildcard
+            selection_mode, preset_index, seed, enable_wildcard,
+            wildcard_priority=wildcard_priority
         )
         
         if self.DEBUG: print(f"[DEBUG] Selected image folder: {selected_image_folder}")

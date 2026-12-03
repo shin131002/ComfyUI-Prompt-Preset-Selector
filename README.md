@@ -9,6 +9,40 @@ A flexible ComfyUI node for selecting text presets from external files with adva
 ![Prompt Preset Selector (Multi-File, Wildcard)](./images/multi-file.webp)
 ![Prompt Preset Selector (Folder, Wildcard)](./images/folder.webp)
 
+## 🆕 New in v1.5.0
+
+### `__name__` Wildcards Can Now Reference YAML Keys
+
+A plain `__name__` wildcard used to look up **only** a `.txt` file. It now also looks up a **YAML key** of the same name in the selected preset file (for the Multi-File and Folder nodes, in their merged YAML data) — the way ComfyUI-Impact-Pack wildcards work. Preset files written in Impact Pack style, whose entries reference each other with plain `__key__`, now expand as written:
+
+```yaml
+poses:
+  - __standing__
+standing:
+  - standing, arms at sides
+  - standing, hand on hip
+```
+
+**This is a behaviour change.** Before v1.5.0, a `__name__` with no matching `.txt` file stayed in the output as literal text. Now, if the selected YAML has a key with that name, the key's content is used instead. If you relied on passing `__name__` through to a later node (such as Impact Pack's own wildcard processing), check your workflows.
+
+### New Widget: `wildcard_priority`
+
+When a name exists **both** as a `.txt` file and as a YAML key, the new `wildcard_priority` widget on every wildcard-capable node decides which one wins:
+
+- `file_first` (default): the `.txt` file wins; the YAML key is used when there is no file
+- `yaml_first`: the YAML key wins; the file is used when there is no key
+
+The setting is per node, so it is saved with each workflow. When both sources exist, a warning naming the file and the winning source is printed to the console (once per name and setting).
+
+### Path-Style Key Resolution
+
+Path-style names such as `__hair/color__` and `{__hair/color__}` now walk the YAML nesting segment by segment, so they always resolve within the branch you named. If the path cannot be resolved, the wildcard stays as literal text with a warning, instead of silently returning a same-named key from a different branch.
+
+### Compatibility
+
+- `wildcard_priority` is an optional widget placed after the v1.4.0 common widgets, so **saved workflows keep their widget values exactly as before**; the new widget simply takes its default (`file_first`). API-format prompts written before v1.5.0 also work unchanged.
+- YAML files are re-read when they change (checked by modification time and size), so editing a preset YAML now also refreshes key lookups without restarting ComfyUI.
+
 ## 🆕 New in v1.4.0
 
 ### Keyword Output
@@ -74,6 +108,7 @@ If your `presets` or `wildcards` folder already contained subfolders, those file
 - 🏷️ **Keyword Output**: Outputs the keywords the selected preset matched, in a form you can use directly in a file name
 - 🎲 **Multiple Selection Modes**: Manual, Sequential, Sequential (continue), Random
 - 🎰 **Wildcard Expansion**: Supports `{A|B|C}`, `__filename__`, and `{__key__|__key__}` syntax
+- 🔀 **YAML Key Fallback**: Plain `__name__` wildcards can also reference YAML keys (Impact Pack style), with a per-node priority setting (v1.5.0)
 - ➕ **Additional Text & Strength**: Append extra text and apply a weight to the whole output without editing the preset file
 - 🔄 **ComfyUI-Impact-Pack Integration**: Compatible with wildcards folder
 - 📝 **Easy Editing**: Edit presets with any text editor - no need to touch Python code
@@ -349,8 +384,10 @@ File search order:
 1. `presets/colors.txt`
 2. `wildcards/colors.txt` (if not found in presets)
 
+If no matching `.txt` file exists, the name is then looked up as a **YAML key** in the selected preset file (the merged YAML data for the Multi-File and Folder nodes), Impact Pack style. A path-style name (`__hair/color__`) walks the YAML nesting segment by segment. When a name exists both as a file and as a YAML key, the node's `wildcard_priority` widget decides which wins (default: `file_first`). See [New in v1.5.0](#-new-in-v150).
+
 Name rules:
-- Write the name without `.txt`. Only `.txt` files are used (not `.yaml`)
+- Write the name without `.txt`. The file lookup uses `.txt` files; the fallback lookup uses YAML keys
 - Files in a subfolder: include the folder, `__portrait/lighting__` (`\` also works)
 - Letters, digits, `_`, `-`, `.` and non-ASCII characters (e.g. Japanese) can be used. Spaces and other symbols cannot
 - Names are case-sensitive on Linux / macOS
@@ -375,6 +412,8 @@ Usage example:
 {__heroes__|__villains__}
 → Selects one item from either heroes or villains keys
 ```
+
+Keys can also be written as paths: `{__characters/heroes__}` walks the nesting (`characters` → `heroes`) segment by segment. The plain form `__characters/heroes__` resolves the same way.
 
 **Important**: This syntax references keys within the selected preset file.
 
@@ -703,6 +742,7 @@ All parameters from the basic version, plus:
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `enable_wildcard` | Boolean | Enable/disable wildcard expansion (default: true) |
+| `wildcard_priority` | Dropdown | For `__name__` existing as both a `.txt` file and a YAML key: `file_first` (default) or `yaml_first` (v1.5.0) |
 
 ### Prompt Preset Selector (Multi-File, Wildcard)
 
@@ -717,6 +757,7 @@ All parameters from the basic version, plus:
 | `preset_index` | Integer | Starting index (0-based) in the combined list |
 | `seed` | Integer | Random seed for reproducible random selection |
 | `enable_wildcard` | Boolean | Enable/disable wildcard expansion (default: true) |
+| `wildcard_priority` | Dropdown | For `__name__` existing as both a `.txt` file and a YAML key: `file_first` (default) or `yaml_first` (v1.5.0) |
 
 ### Prompt Preset Selector (Folder, Wildcard)
 
@@ -730,6 +771,7 @@ All parameters from the basic version, plus:
 | `preset_index` | Integer | Starting index (0-based) in the combined list |
 | `seed` | Integer | Random seed for reproducible random selection |
 | `enable_wildcard` | Boolean | Enable/disable wildcard expansion (default: true) |
+| `wildcard_priority` | Dropdown | For `__name__` existing as both a `.txt` file and a YAML key: `file_first` (default) or `yaml_first` (v1.5.0) |
 
 ### Common Parameters (all nodes, v1.4.0)
 

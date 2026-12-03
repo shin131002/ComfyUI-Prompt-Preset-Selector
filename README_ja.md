@@ -9,6 +9,40 @@
 ![Prompt Preset Selector (Multi-File, Wildcard)](./images/multi-file.webp)
 ![Prompt Preset Selector (Folder, Wildcard)](./images/folder.webp)
 
+## 🆕 v1.5.0の新機能
+
+### `__name__`でYAMLキーも参照できるようになりました
+
+素の`__name__`は、これまで`.txt`ファイルだけを探していました。今回から、選択中のプリセットファイルにある**同名のYAMLキー**も探すようになりました（Multi-File版・Folder版では統合されたYAMLデータが対象）。ComfyUI-Impact-Packのワイルドカードと同じ動きです。Impact Pack形式で書かれたプリセット（項目同士が素の`__key__`で参照し合うもの）が、そのまま展開できるようになります：
+
+```yaml
+poses:
+  - __standing__
+standing:
+  - standing, arms at sides
+  - standing, hand on hip
+```
+
+**挙動が変わります。** v1.4.0までは、対応する`.txt`がない`__name__`は文字列のまま出力に残っていました。今回からは、選択中のYAMLに同名のキーがあれば、その内容に置き換わります。`__name__`を後段のノード（Impact Pack自身のワイルドカード処理など）へ渡す前提のワークフローでは、確認してください。
+
+### 新しいウィジェット: `wildcard_priority`
+
+名前が`.txt`ファイルとYAMLキーの**両方**に存在する場合に、どちらを使うかを決める`wildcard_priority`を、ワイルドカード対応の全ノードに追加しました：
+
+- `file_first`（デフォルト）: `.txt`ファイルが優先。ファイルがない場合にYAMLキーを使う
+- `yaml_first`: YAMLキーが優先。キーがない場合にファイルを使う
+
+設定はノードごとに持つので、ワークフローと一緒に保存されます。両方に存在する場合は、対象ファイルとどちらを使ったかをコンソールに警告として出します（同じ名前・設定では1回だけ）。
+
+### パス形式のキー解決
+
+`__hair/color__`や`{__hair/color__}`のようなパス形式の名前は、YAMLの入れ子を区切りごとにたどって解決するようになりました。指定した枝の中で必ず解決します。たどれない場合は、別の枝にある同名キーを黙って拾わず、文字列のまま残して警告を出します。
+
+### 互換性
+
+- `wildcard_priority`はoptionalのウィジェットで、v1.4.0の共通ウィジェットの後ろに置いたため、**保存済みワークフローのウィジェット値はこれまでどおり**に読み込まれます（新しいウィジェットにはデフォルトの`file_first`が入ります）。v1.4.0以前のAPI形式プロンプトもそのまま使えます。
+- YAMLファイルは変更されると読み直されます（更新時刻とサイズで照合）。ComfyUIを再起動しなくても、プリセットYAMLの編集がキー参照にも反映されます。
+
 ## 🆕 v1.4.0の新機能
 
 ### keyword出力
@@ -74,6 +108,7 @@ presets/
 - 🏷️ **keyword出力**: 選ばれたプリセットがマッチしたキーワードを、ファイル名などにそのまま使える形で出力
 - 🎲 **複数の選択モード**: Manual、Sequential、Sequential (continue)、Random
 - 🎰 **Wildcard展開機能**: `{A|B|C}`、`__filename__`、`{__key__|__key__}`構文に対応
+- 🔀 **YAMLキーへのフォールバック**: 素の`__name__`でもYAMLキーを参照可能（Impact Pack形式）。優先順はノードごとに設定可能（v1.5.0）
 - ➕ **追加テキストと強度**: プリセットファイルを編集せずに、テキストの付け足しと出力全体への強度指定が可能
 - 🔄 **ComfyUI-Impact-Pack連携**: wildcardsフォルダとの互換性
 - 📝 **簡単な編集**: 任意のテキストエディタでプリセットを編集可能（Pythonコードの変更不要）
@@ -349,8 +384,10 @@ __colors__ dress
 1. `presets/colors.txt`
 2. `wildcards/colors.txt`（presetsになければ）
 
+対応する`.txt`ファイルがない場合は、選択中のプリセットファイルにある**同名のYAMLキー**を探します（Multi-File版・Folder版では統合されたYAMLデータが対象）。Impact Pack形式です。パス形式の名前（`__hair/color__`）は、YAMLの入れ子を区切りごとにたどります。ファイルとYAMLキーの両方に存在する場合は、ノードの`wildcard_priority`でどちらを使うか決めます（デフォルトは`file_first`）。詳しくは[v1.5.0の新機能](#-v150の新機能)を参照してください。
+
 名前のルール：
-- `.txt`を付けずに書きます。対象は`.txt`ファイルのみです（`.yaml`は対象外）
+- `.txt`を付けずに書きます。ファイルの検索対象は`.txt`ファイルで、見つからない場合はYAMLキーを探します
 - サブフォルダ内のファイルはフォルダ名を含めて書きます：`__portrait/lighting__`（`\`区切りも可）
 - 使える文字は英数字・`_`・`-`・`.`と、日本語などの非ASCII文字です。スペースやその他の記号は使えません
 - Linux / macOSでは大文字小文字を区別します
@@ -375,6 +412,8 @@ characters:
 {__heroes__|__villains__}
 → heroesまたはvillainsキーの内容から1つを選択
 ```
+
+キーはパス形式でも書けます：`{__characters/heroes__}`は入れ子（`characters` → `heroes`）を区切りごとにたどります。素の`__characters/heroes__`も同じように解決します。
 
 **重要**: この構文は、選択されたプリセットファイル内のキーを参照します。
 
@@ -703,6 +742,7 @@ presets:
 | パラメータ | 型 | 説明 |
 |-----------|------|-------------|
 | `enable_wildcard` | ブール値 | wildcard展開のON/OFF（デフォルト：true） |
+| `wildcard_priority` | ドロップダウン | `__name__`が`.txt`ファイルとYAMLキーの両方にある場合の優先順：`file_first`（デフォルト）／`yaml_first`（v1.5.0） |
 
 ### Prompt Preset Selector (Multi-File, Wildcard)（複数ファイル版）
 
@@ -717,6 +757,7 @@ presets:
 | `preset_index` | 整数 | 結合後リストの開始インデックス（0始まり） |
 | `seed` | 整数 | ランダム選択用シード |
 | `enable_wildcard` | ブール値 | wildcard展開のON/OFF（デフォルト：true） |
+| `wildcard_priority` | ドロップダウン | `__name__`が`.txt`ファイルとYAMLキーの両方にある場合の優先順：`file_first`（デフォルト）／`yaml_first`（v1.5.0） |
 
 ### Prompt Preset Selector (Folder, Wildcard)（フォルダ版）
 
@@ -730,6 +771,7 @@ presets:
 | `preset_index` | 整数 | 結合後リストの開始インデックス（0始まり） |
 | `seed` | 整数 | ランダム選択用シード |
 | `enable_wildcard` | ブール値 | wildcard展開のON/OFF（デフォルト：true） |
+| `wildcard_priority` | ドロップダウン | `__name__`が`.txt`ファイルとYAMLキーの両方にある場合の優先順：`file_first`（デフォルト）／`yaml_first`（v1.5.0） |
 
 ### 全ノード共通パラメータ（v1.4.0）
 

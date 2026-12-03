@@ -28,7 +28,7 @@ import random
 import re
 from pathlib import Path
 
-from .nodes import PromptPresetSelectorWithWildcard, YAML_AVAILABLE, YAML_SUFFIXES
+from .nodes import PromptPresetSelectorWithWildcard, YAML_AVAILABLE, YAML_SUFFIXES, WILDCARD_PRIORITIES
 
 
 def merge_yaml_structures(structures):
@@ -97,46 +97,14 @@ def select_from_filtered(filtered_items, selection_mode, preset_index, seed, sta
 
 class _MergedYamlWildcardMixin:
     """
-    Overrides PromptPresetSelectorWithWildcard._expand_yaml_key_wildcards
-    so that {__key__|__key__} expansion searches across a merged YAML
-    structure (self._merged_yaml_data) built from all combined source
-    files, instead of a single current_file.
+    Supplies the merged YAML structure (self._merged_yaml_data, built
+    from all combined source files) for YAML key lookups, instead of a
+    single current_file. This covers both the braced {__key__|__key__}
+    syntax and the YAML side of plain __name__ resolution.
     """
 
-    def _expand_yaml_key_wildcards(self, text, is_sequential, state_key, current_file):
-        yaml_data = getattr(self, '_merged_yaml_data', None)
-        if not yaml_data:
-            return text
-
-        pattern = r'\{(__[^}]+__(?:\|__[^}]+__)*)\}'
-
-        def replace_yaml_key(match):
-            keys_str = match.group(1)
-            keys = re.findall(r'__(.+?)__', keys_str)
-            if not keys:
-                return match.group(0)
-
-            all_choices = []
-            for key in keys:
-                key_content = self.get_yaml_key_content(yaml_data, key)
-                all_choices.extend(key_content)
-
-            if not all_choices:
-                print(f"[Multi-Source Preset Selector] Warning: No content found for YAML keys: {keys}")
-                return match.group(0)
-
-            if is_sequential:
-                wc_state_key = f"{state_key}_yamlkey_{keys_str}"
-                if wc_state_key not in self._wildcard_state:
-                    self._wildcard_state[wc_state_key] = 0
-                index = self._wildcard_state[wc_state_key] % len(all_choices)
-                selected = all_choices[index]
-                self._wildcard_state[wc_state_key] = (index + 1) % len(all_choices)
-                return selected
-            else:
-                return random.choice(all_choices)
-
-        return re.sub(pattern, replace_yaml_key, text)
+    def _wildcard_yaml_data(self, current_file):
+        return getattr(self, '_merged_yaml_data', None)
 
 
 class MultiFilePromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelectorWithWildcard):
@@ -184,7 +152,9 @@ class MultiFilePromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelect
             "enable_wildcard": ("BOOLEAN", {"default": True}),
         })
 
-        return {"required": required}
+        # Optional, for the same saved-workflow reason as in nodes.py.
+        return {"required": required,
+                "optional": {"wildcard_priority": (list(WILDCARD_PRIORITIES), {"default": "file_first"})}}
 
     # keyword (v1.4.0) is appended last: saved workflows link outputs by slot index
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
@@ -198,12 +168,12 @@ class MultiFilePromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelect
                     enabled2, preset_file2, absolute_path2,
                     enabled3, preset_file3, absolute_path3,
                     keyword, keyword_mode, selection_mode,
-                    preset_index, seed, enable_wildcard):
+                    preset_index, seed, enable_wildcard, wildcard_priority="file_first"):
         return (f"{enabled1}_{preset_file1}_{absolute_path1}_"
                 f"{enabled2}_{preset_file2}_{absolute_path2}_"
                 f"{enabled3}_{preset_file3}_{absolute_path3}_"
                 f"{keyword}_{keyword_mode}_"
-                f"{selection_mode}_{preset_index}_{seed}_{enable_wildcard}")
+                f"{selection_mode}_{preset_index}_{seed}_{enable_wildcard}_{wildcard_priority}")
 
     def _resolve_source(self, enabled, preset_file, absolute_path):
         """
@@ -241,7 +211,7 @@ class MultiFilePromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelect
                              enabled2, preset_file2, absolute_path2,
                              enabled3, preset_file3, absolute_path3,
                              keyword, keyword_mode, selection_mode,
-                             preset_index, seed, enable_wildcard):
+                             preset_index, seed, enable_wildcard, wildcard_priority="file_first"):
 
         sources = []
         for en, pf, ap in ((enabled1, preset_file1, absolute_path1),
@@ -304,7 +274,7 @@ class MultiFilePromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelect
         if enable_wildcard and output_text:
             original_text = output_text
             wc_state_key = f"{state_key}_wildcard"
-            output_text = self.expand_wildcards(output_text, seed, selection_mode, wc_state_key, current_file=None)
+            output_text = self.expand_wildcards(output_text, seed, selection_mode, wc_state_key, current_file=None, wildcard_priority=wildcard_priority)
             if output_text != original_text:
                 mode_info = "sequential" if selection_mode in ["Sequential", "Sequential (continue)"] else "random"
                 info += f"\n[Wildcards expanded: {mode_info}]"
@@ -344,6 +314,9 @@ class FolderPromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelectorW
                 "preset_index": ("INT", {"default": 0, "min": 0, "max": 9999, "step": 1}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
                 "enable_wildcard": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "wildcard_priority": (list(WILDCARD_PRIORITIES), {"default": "file_first"}),
             }
         }
 
@@ -355,9 +328,9 @@ class FolderPromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelectorW
 
     @classmethod
     def IS_CHANGED(cls, folder_path, exclude_pattern, keyword, keyword_mode, selection_mode,
-                    preset_index, seed, enable_wildcard):
+                    preset_index, seed, enable_wildcard, wildcard_priority="file_first"):
         return (f"{folder_path}_{exclude_pattern}_{keyword}_{keyword_mode}_"
-                f"{selection_mode}_{preset_index}_{seed}_{enable_wildcard}")
+                f"{selection_mode}_{preset_index}_{seed}_{enable_wildcard}_{wildcard_priority}")
 
     def _collect_folder_files(self, folder_path, exclude_pattern):
         """
@@ -394,7 +367,7 @@ class FolderPromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelectorW
         return results, None
 
     def select_folder_preset(self, folder_path, exclude_pattern, keyword, keyword_mode,
-                              selection_mode, preset_index, seed, enable_wildcard):
+                              selection_mode, preset_index, seed, enable_wildcard, wildcard_priority="file_first"):
 
         if not folder_path or not folder_path.strip():
             msg = "folder_path is empty"
@@ -458,7 +431,7 @@ class FolderPromptPresetSelector(_MergedYamlWildcardMixin, PromptPresetSelectorW
         if enable_wildcard and output_text:
             original_text = output_text
             wc_state_key = f"{state_key}_wildcard"
-            output_text = self.expand_wildcards(output_text, seed, selection_mode, wc_state_key, current_file=None)
+            output_text = self.expand_wildcards(output_text, seed, selection_mode, wc_state_key, current_file=None, wildcard_priority=wildcard_priority)
             if output_text != original_text:
                 mode_info = "sequential" if selection_mode in ["Sequential", "Sequential (continue)"] else "random"
                 info += f"\n[Wildcards expanded: {mode_info}]"
